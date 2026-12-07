@@ -9,7 +9,7 @@
       <desc lang="EN">Find albums with missing, small, or corrupted album art and replace them with covers from MusicBrainz and the Cover Art Archive.</desc>
       <category>tools</category>
       <url>https://raw.githubusercontent.com/mattkoopmans/lms-coverartfixer/main/releases/CoverArtFixer-0.1.zip</url>
-      <sha></sha>
+      <sha>775f0b8852aac074ac56793d5067c9a16659ea94</sha>
       <creator>Matt Koopmans</creator>
       <link>https://github.com/mattkoopmans/lms-coverartfixer</link>
     </plugin>
