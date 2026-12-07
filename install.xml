@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<extension>
+  <name>PLUGIN_COVER_ART_FIXER</name>
+  <module>Plugins::CoverArtFixer::Plugin</module>
+  <category>tools</category>
+  <version>0.1</version>
+  <description>PLUGIN_COVER_ART_FIXER_DESC</description>
+  <creator>Matt Koopmans</creator>
+  <homepageURL>https://github.com/mattkoopmans/lms-coverartfixer#readme</homepageURL>
+  <optionsURL>plugins/CoverArtFixer/settings/basic.html</optionsURL>
+  <defaultState>enabled</defaultState>
+  <targetApplication>
+    <id>SqueezeCenter</id>
+    <minVersion>8.0</minVersion>
+    <maxVersion>*</maxVersion>
+  </targetApplication>
+</extension>

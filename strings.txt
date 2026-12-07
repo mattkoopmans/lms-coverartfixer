@@ -1,0 +1,53 @@
+PLUGIN_COVER_ART_FIXER
+	EN	Cover Art Fixer
+
+PLUGIN_COVER_ART_FIXER_DESC
+	EN	Find albums with missing, small, or corrupted album art and replace them with covers from MusicBrainz and the Cover Art Archive.
+
+PLUGIN_COVER_ART_FIXER_SETTINGS
+	EN	Cover Art Fixer
+
+PLUGIN_COVER_ART_FIXER_OPEN_UI
+	EN	Open Cover Art Fixer
+
+PLUGIN_COVER_ART_FIXER_OPEN_UI_DESC
+	EN	Launch the interactive Cover Art Fixer page to scan your library, inspect missing, small, or corrupted covers, and pick replacements from MusicBrainz.
+
+PLUGIN_COVER_ART_FIXER_MIN_SIZE
+	EN	Minimum cover dimension (px)
+
+PLUGIN_COVER_ART_FIXER_MIN_SIZE_DESC
+	EN	Albums whose cover art width or height is smaller than this number of pixels are flagged as small. Default: 500.
+
+PLUGIN_COVER_ART_FIXER_COVER_FILENAME
+	EN	Saved cover filename
+
+PLUGIN_COVER_ART_FIXER_COVER_FILENAME_DESC
+	EN	Base filename (without extension) saved in the album folder when replacing artwork. The image extension (.jpg or .png) is added automatically. Default: cover.
+
+PLUGIN_COVER_ART_FIXER_BACKUP_EXISTING
+	EN	Back up existing cover files
+
+PLUGIN_COVER_ART_FIXER_BACKUP_EXISTING_DESC
+	EN	Before replacing an existing standalone cover file in an album folder, rename the old file with a .bak extension instead of overwriting it.
+
+PLUGIN_COVER_ART_FIXER_ALL_DISC_DIRS
+	EN	Save to all album folders (multi-disc)
+
+PLUGIN_COVER_ART_FIXER_ALL_DISC_DIRS_DESC
+	EN	For albums whose tracks are split across multiple directories (e.g. Disc 1 / Disc 2), save the selected cover into each directory so Lyrion Music Server displays it consistently for every track.
+
+PLUGIN_COVER_ART_FIXER_PREFER_SIZE
+	EN	Preferred download resolution
+
+PLUGIN_COVER_ART_FIXER_PREFER_SIZE_DESC
+	EN	Choose whether to download the original full-resolution Cover Art Archive image or a resized 1200px / 500px version.
+
+PLUGIN_COVER_ART_FIXER_PREFER_SIZE_FULL
+	EN	Full original resolution
+
+PLUGIN_COVER_ART_FIXER_PREFER_SIZE_1200
+	EN	1200 px (recommended for large libraries)
+
+PLUGIN_COVER_ART_FIXER_PREFER_SIZE_500
+	EN	500 px

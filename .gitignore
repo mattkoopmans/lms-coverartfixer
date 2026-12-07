@@ -1,0 +1,8 @@
+build/
+*.bak
+*.swp
+*~
+.DS_Store
+check.zip
+raw-check.zip
+zip-contents.txt

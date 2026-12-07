@@ -1,0 +1,41 @@
+[% PROCESS settings/header.html %]
+
+	<div class="prefDesc">[% "PLUGIN_COVER_ART_FIXER_DESC" | string %]</div>
+
+	[% WRAPPER setting title="PLUGIN_COVER_ART_FIXER_OPEN_UI" desc="PLUGIN_COVER_ART_FIXER_OPEN_UI_DESC" %]
+		<a href="[% webroot %]plugins/CoverArtFixer/index.html" target="_blank" rel="noopener"
+		   style="display:inline-block;padding:6px 14px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:4px;font-weight:bold;">
+			[% "PLUGIN_COVER_ART_FIXER_OPEN_UI" | string %] &#8599;
+		</a>
+		[% IF scan_status.has_results %]
+			<span style="margin-left:12px;font-size:90%;opacity:0.85;">
+				Last audit: [% scan_status.counts.missing %] missing, [% scan_status.counts.small %] small, [% scan_status.counts.corrupted %] corrupted, [% scan_status.counts.ok %] ok
+			</span>
+		[% END %]
+	[% END %]
+
+	[% WRAPPER setting title="PLUGIN_COVER_ART_FIXER_MIN_SIZE" desc="PLUGIN_COVER_ART_FIXER_MIN_SIZE_DESC" %]
+		<input type="text" class="stdedit" name="pref_min_size" value="[% prefs.min_size %]" size="6" /> px
+	[% END %]
+
+	[% WRAPPER setting title="PLUGIN_COVER_ART_FIXER_COVER_FILENAME" desc="PLUGIN_COVER_ART_FIXER_COVER_FILENAME_DESC" %]
+		<input type="text" class="stdedit" name="pref_cover_filename" value="[% prefs.cover_filename %]" size="20" />
+	[% END %]
+
+	[% WRAPPER setting title="PLUGIN_COVER_ART_FIXER_PREFER_SIZE" desc="PLUGIN_COVER_ART_FIXER_PREFER_SIZE_DESC" %]
+		<select class="stdedit" name="pref_prefer_size">
+			<option value="full" [% IF prefs.prefer_size == 'full' || !prefs.prefer_size %]selected[% END %]>[% "PLUGIN_COVER_ART_FIXER_PREFER_SIZE_FULL" | string %]</option>
+			<option value="1200" [% IF prefs.prefer_size == '1200' %]selected[% END %]>[% "PLUGIN_COVER_ART_FIXER_PREFER_SIZE_1200" | string %]</option>
+			<option value="500"  [% IF prefs.prefer_size == '500'  %]selected[% END %]>[% "PLUGIN_COVER_ART_FIXER_PREFER_SIZE_500"  | string %]</option>
+		</select>
+	[% END %]
+
+	[% WRAPPER setting title="PLUGIN_COVER_ART_FIXER_BACKUP_EXISTING" desc="PLUGIN_COVER_ART_FIXER_BACKUP_EXISTING_DESC" %]
+		<input type="checkbox" name="pref_backup_existing" id="pref_backup_existing" value="1" [% IF prefs.backup_existing %]checked="checked"[% END %] />
+	[% END %]
+
+	[% WRAPPER setting title="PLUGIN_COVER_ART_FIXER_ALL_DISC_DIRS" desc="PLUGIN_COVER_ART_FIXER_ALL_DISC_DIRS_DESC" %]
+		<input type="checkbox" name="pref_all_disc_dirs" id="pref_all_disc_dirs" value="1" [% IF prefs.all_disc_dirs %]checked="checked"[% END %] />
+	[% END %]
+
+[% PROCESS settings/footer.html %]
