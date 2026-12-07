@@ -1184,7 +1184,11 @@ body {
 				: placeholderSvg(st);
 
 			var yearSuffix = album.year ? ' (' + escapeHtml(album.year) + ')' : '';
-			var srcLabel = album.source === 'embedded' ? 'Embedded' : (album.source === 'file' ? 'File' : 'None');
+			var srcLabel = album.source === 'embedded'
+				? 'Embedded'
+				: (album.source === 'lms_storage'
+					? 'LMS Storage'
+					: (album.source === 'file' ? 'File' : 'None'));
 
 			card.innerHTML =
 				'<div class="cover-wrap">' +
@@ -1413,9 +1417,14 @@ body {
 			updateCounts(res);
 
 			var dims = (res.width && res.height) ? (res.width + 'x' + res.height + ' ' + String(res.format || '').toUpperCase()) : 'image';
-			var msg = 'Saved ' + dims + ' to ' + (res.saved_path || 'album folder');
-			if (Number(res.saved_count || 0) > 1) {
-				msg += ' (+ ' + (Number(res.saved_count) - 1) + ' disc folder(s))';
+			var msg;
+			if (res.storage_used === 'plugin_storage') {
+				msg = 'Saved ' + dims + ' to LMS read-only storage' + (Number(res.fallback_used || 0) === 1 ? ' (album folder was read-only)' : '');
+			} else {
+				msg = 'Saved ' + dims + ' to ' + (res.saved_path || 'album folder');
+				if (Number(res.saved_count || 0) > 1) {
+					msg += ' (+ ' + (Number(res.saved_count) - 1) + ' disc folder(s))';
+				}
 			}
 			if (res.db_warning) {
 				msg += ' (Note: run a quick rescan if LMS does not refresh immediately)';
@@ -1502,6 +1511,23 @@ body {
 		runMusicBrainzSearch();
 	});
 
+	// Support direct launch from an album's context menu (?album_id=123)
+	var urlParams = new URLSearchParams(window.location.search);
+	var requestedAlbumId = urlParams.get('album_id');
+
+	function openRequestedAlbum(albumId) {
+		if (!albumId || !/^\d+$/.test(albumId)) return;
+		rpc(['coverartfixer', 'inspect', 'album_id:' + albumId]).then(function (res) {
+			if (Number(res.ok || 0) === 1 && Array.isArray(res.albums_loop) && res.albums_loop.length) {
+				openPickerModal(res.albums_loop[0]);
+			} else if (res.error) {
+				showToast('Could not open album #' + albumId + ': ' + res.error, 'err');
+			}
+		}).catch(function (err) {
+			showToast('Could not inspect album #' + albumId + ': ' + err.message, 'err');
+		});
+	}
+
 	// Initial load: check existing scan status; if never scanned yet, start automatically
 	rpc(['coverartfixer', 'status']).then(function (res) {
 		if (res.min_size) el.minSizeInput.value = res.min_size;
@@ -1509,11 +1535,15 @@ body {
 		updateCounts(res);
 		updateScanBanner(res);
 
+		if (requestedAlbumId) {
+			openRequestedAlbum(requestedAlbumId);
+		}
+
 		if (Number(res.running || 0) === 1) {
 			startPolling();
 		} else if (Number(res.has_results || 0) === 1) {
 			loadAlbums();
-		} else {
+		} else if (!requestedAlbumId) {
 			triggerScan(false);
 		}
 	}).catch(function (err) {

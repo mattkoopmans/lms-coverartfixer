@@ -17,6 +17,7 @@ use Slim::Utils::Misc;
 use Slim::Utils::Prefs;
 use Slim::Utils::Timers;
 
+use Plugins::CoverArtFixer::CoverSaver;
 use Plugins::CoverArtFixer::ImageInspector;
 
 use constant BATCH_SIZE     => 20;
@@ -213,6 +214,14 @@ sub get_album_record {
 	return inspect_album_by_id($album_id);
 }
 
+# Quick check whether an album has local file:// tracks (used by context menu).
+sub is_local_album {
+	my ($album_id) = @_;
+	return 0 if !defined $album_id || $album_id !~ /^\d+$/;
+	my $tracks = eval { _fetch_album_tracks($album_id) };
+	return (ref($tracks) eq 'ARRAY' && @$tracks > 0) ? 1 : 0;
+}
+
 # Return filtered, searched, sorted, paginated albums from the latest scan.
 sub query_albums {
 	my (%opts) = @_;
@@ -399,6 +408,17 @@ sub inspect_album_row {
 		file_size      => 0,
 	};
 
+	# 0. Cover saved in LMS plugin storage (read-only library mode)
+	my $stored_cover = Plugins::CoverArtFixer::CoverSaver::get_stored_cover_for_dirs(\@dirs);
+	if (defined $stored_cover && -f $stored_cover) {
+		my $info = Plugins::CoverArtFixer::ImageInspector::inspect_file(
+			$stored_cover,
+			min_size   => $min_size,
+			deep_check => 1,
+		);
+		return _merge_inspection($base_record, $info, 'lms_storage', $stored_cover);
+	}
+
 	# 1. Standalone cover path recorded in LMS tracks.cover
 	if (defined $db_cover_file && -e $db_cover_file) {
 		my $info = Plugins::CoverArtFixer::ImageInspector::inspect_file(
@@ -406,7 +426,9 @@ sub inspect_album_row {
 			min_size   => $min_size,
 			deep_check => 1,
 		);
-		return _merge_inspection($base_record, $info, 'file', $db_cover_file);
+		my $storage_dir = Plugins::CoverArtFixer::CoverSaver::get_plugin_storage_dir();
+		my $src = (index($db_cover_file, $storage_dir) == 0) ? 'lms_storage' : 'file';
+		return _merge_inspection($base_record, $info, $src, $db_cover_file);
 	}
 
 	# 2. Standalone cover image on disk inside the album folder(s)

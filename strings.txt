@@ -7,6 +7,15 @@ PLUGIN_COVER_ART_FIXER_DESC
 PLUGIN_COVER_ART_FIXER_SETTINGS
 	EN	Cover Art Fixer
 
+PLUGIN_COVER_ART_FIXER_FIND_ALBUM_ART
+	EN	Find / Replace Cover Art
+
+PLUGIN_COVER_ART_FIXER_OPEN_IN_WEBUI
+	EN	Open in Cover Art Fixer (custom search & full preview)
+
+PLUGIN_COVER_ART_FIXER_NO_MENU_RESULTS
+	EN	No covers found on MusicBrainz for this title. Use "Open in Cover Art Fixer" above to edit the search.
+
 PLUGIN_COVER_ART_FIXER_OPEN_UI
 	EN	Open Cover Art Fixer
 
@@ -18,6 +27,21 @@ PLUGIN_COVER_ART_FIXER_MIN_SIZE
 
 PLUGIN_COVER_ART_FIXER_MIN_SIZE_DESC
 	EN	Albums whose cover art width or height is smaller than this number of pixels are flagged as small. Default: 500.
+
+PLUGIN_COVER_ART_FIXER_STORAGE_MODE
+	EN	Cover storage mode
+
+PLUGIN_COVER_ART_FIXER_STORAGE_MODE_DESC
+	EN	Choose where replacement covers are saved. In Auto mode, covers are written into the album folder when writable, and automatically stored inside Lyrion Music Server's plugin directory when your music library is read-only (re-applied automatically after library rescans).
+
+PLUGIN_COVER_ART_FIXER_STORAGE_AUTO
+	EN	Auto (album folder, fall back to LMS storage if read-only)
+
+PLUGIN_COVER_ART_FIXER_STORAGE_ALBUM
+	EN	Album folder only (requires write permission on music folders)
+
+PLUGIN_COVER_ART_FIXER_STORAGE_PLUGIN
+	EN	LMS plugin storage only (never modify music folders)
 
 PLUGIN_COVER_ART_FIXER_COVER_FILENAME
 	EN	Saved cover filename

@@ -26,6 +26,7 @@ sub page {
 sub prefs {
 	return ($prefs, qw(
 		min_size
+		storage_mode
 		cover_filename
 		backup_existing
 		all_disc_dirs
@@ -47,6 +48,10 @@ sub handler {
 			$params->{pref_min_size} = $min_size;
 		}
 
+		# Storage mode (auto | album_folder | plugin_storage)
+		$params->{pref_storage_mode} =
+			Plugins::CoverArtFixer::CoverSaver::normalize_storage_mode($params->{pref_storage_mode});
+
 		# Sanitize saved cover base filename
 		$params->{pref_cover_filename} =
 			Plugins::CoverArtFixer::CoverSaver::sanitize_base_filename($params->{pref_cover_filename});
@@ -61,7 +66,9 @@ sub handler {
 	}
 
 	my $status = Plugins::CoverArtFixer::Scanner::get_status();
-	$params->{scan_status} = $status;
+	$params->{scan_status}         = $status;
+	$params->{stored_covers_count} = Plugins::CoverArtFixer::CoverSaver::count_stored_covers();
+	$params->{plugin_storage_dir}  = Plugins::CoverArtFixer::CoverSaver::get_plugin_storage_dir();
 
 	return $class->SUPER::handler($client, $params);
 }

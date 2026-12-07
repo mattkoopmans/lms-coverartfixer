@@ -170,9 +170,18 @@ BEGIN {
 	{
 		package Slim::Control::Request;
 		our %DISPATCH;
+		our @SUBSCRIPTIONS;
 		sub addDispatch {
 			my ($terms, $def) = @_;
 			$DISPATCH{ join(' ', @$terms) } = $def;
+		}
+		sub subscribe {
+			my ($cb, $events) = @_;
+			push @SUBSCRIPTIONS, { cb => $cb, events => $events };
+		}
+		sub unsubscribe {
+			my ($cb) = @_;
+			@SUBSCRIPTIONS = grep { $_->{cb} != $cb } @SUBSCRIPTIONS;
 		}
 		sub new_mock {
 			my ($class, %params) = @_;
@@ -198,6 +207,30 @@ BEGIN {
 			$self->{results}{$loop}[$idx]{$k} = $v;
 		}
 		$INC{'Slim/Control/Request.pm'} = 1;
+	}
+
+	# Mock Slim::Utils::OSDetect, Slim::Utils::Network, Slim::Menu::AlbumInfo
+	{
+		package Slim::Utils::OSDetect;
+		our $PREFS_DIR;
+		sub dirsFor {
+			my ($what) = @_;
+			return $PREFS_DIR if $what eq 'prefs';
+			return undef;
+		}
+		$INC{'Slim/Utils/OSDetect.pm'} = 1;
+
+		package Slim::Utils::Network;
+		sub serverURL { return 'http://127.0.0.1:9000' }
+		$INC{'Slim/Utils/Network.pm'} = 1;
+
+		package Slim::Menu::AlbumInfo;
+		our %PROVIDERS;
+		sub registerInfoProvider {
+			my ($class, $name, %opts) = @_;
+			$PROVIDERS{$name} = \%opts;
+		}
+		$INC{'Slim/Menu/AlbumInfo.pm'} = 1;
 	}
 
 	# Mock Slim::Utils::ArtworkCache
@@ -257,6 +290,12 @@ BEGIN {
 			elsif ($sql =~ /FROM tracks/i && $sql =~ /WHERE album = \?/i) {
 				my @t = sort { $a->{id} <=> $b->{id} }
 					grep { $_->{album} == $bind[0] && $_->{audio} && $_->{url} =~ /^file:\/\// }
+					values %Slim::Schema::TRACKS;
+				$self->{rows} = [ map { { %$_ } } @t ];
+			}
+			elsif ($sql =~ /FROM tracks/i && $sql =~ /WHERE audio = 1/i) {
+				my @t = sort { $a->{id} <=> $b->{id} }
+					grep { $_->{audio} && $_->{url} =~ /^file:\/\// }
 					values %Slim::Schema::TRACKS;
 				$self->{rows} = [ map { { %$_ } } @t ];
 			}
@@ -695,6 +734,7 @@ subtest 'Settings handler clamps min_size and sanitizes cover_filename' => sub {
 	my $params = {
 		saveSettings         => 1,
 		pref_min_size        => 10,
+		pref_storage_mode    => 'plugin_storage',
 		pref_cover_filename  => '../../evil/My Cover.JPG',
 		pref_backup_existing => 1,
 		pref_all_disc_dirs   => 0,
@@ -702,10 +742,197 @@ subtest 'Settings handler clamps min_size and sanitizes cover_filename' => sub {
 	};
 	$settings->handler(undef, $params);
 	my $prefs = Slim::Utils::Prefs::preferences('plugin.coverartfixer');
-	is($prefs->get('min_size'),       64,         'clamped too-small min_size to 64');
-	is($prefs->get('cover_filename'), 'My_Cover', 'stripped traversal & extension from cover_filename');
-	is($prefs->get('prefer_size'),    '1200',     'saved valid prefer_size');
-	is($prefs->get('all_disc_dirs'),  0,          'saved unchecked boolean as 0');
+	is($prefs->get('min_size'),       64,               'clamped too-small min_size to 64');
+	is($prefs->get('storage_mode'),   'plugin_storage', 'saved valid storage_mode');
+	is($prefs->get('cover_filename'), 'My_Cover',       'stripped traversal & extension from cover_filename');
+	is($prefs->get('prefer_size'),    '1200',           'saved valid prefer_size');
+	is($prefs->get('all_disc_dirs'),  0,                'saved unchecked boolean as 0');
+};
+
+# ---------------------------------------------------------------------------
+# 5. Read-only library storage mode & rescan persistence tests
+# ---------------------------------------------------------------------------
+subtest 'Read-only library storage mode fallback and rescan reapply' => sub {
+	my $prefs_root = tempdir(CLEANUP => 1);
+	local $Slim::Utils::OSDetect::PREFS_DIR = $prefs_root;
+
+	my $lib    = tempdir(CLEANUP => 1);
+	my $ro_dir = File::Spec->catdir($lib, 'Doe Maar', 'Doe De Dub');
+	make_path($ro_dir);
+	my $ro_track = File::Spec->catfile($ro_dir, '01.flac');
+	write_bin($ro_track, 'audio');
+
+	# Make album directory read-only
+	chmod 0555, $ro_dir;
+
+	%Slim::Schema::ALBUMS = (
+		10 => { id => 10, title => 'Doe De Dub', artist => 'Doe Maar', year => 1982, artwork => 'bad10', musicbrainz_id => '' },
+	);
+	%Slim::Schema::TRACKS = (
+		201 => { id => 201, album => 10, audio => 1, url => "file://$ro_track", cover => '999', coverid => 'bad10' },
+	);
+
+	my $prefs = Slim::Utils::Prefs::preferences('plugin.coverartfixer');
+	$prefs->set('stored_covers', {});
+	$prefs->set('min_size', 500);
+
+	my $jpg = make_jpeg(1000, 1000);
+	my $info = Plugins::CoverArtFixer::ImageInspector::inspect_bytes(\$jpg, min_size => 1, deep_check => 0);
+
+	# Strict album_folder mode must fail with helpful username message on read-only dir
+	my $strict_res = Plugins::CoverArtFixer::CoverSaver::save_cover(
+		album_id     => 10,
+		bytes_ref    => \$jpg,
+		image_info   => $info,
+		storage_mode => 'album_folder',
+	);
+	is($strict_res->{ok}, 0, 'album_folder mode rejects read-only folder');
+	like($strict_res->{error}, qr/running as '/i, 'error includes OS username hint');
+
+	# Auto mode must automatically fall back to LMS plugin storage
+	my $auto_res = Plugins::CoverArtFixer::CoverSaver::save_cover(
+		album_id     => 10,
+		bytes_ref    => \$jpg,
+		image_info   => $info,
+		storage_mode => 'auto',
+	);
+	is($auto_res->{ok},            1,                'auto mode succeeded on read-only dir');
+	is($auto_res->{storage_used},  'plugin_storage', 'auto mode used plugin_storage');
+	is($auto_res->{fallback_used}, 1,                'reported fallback_used=1');
+	ok(-f $auto_res->{primary_path}, 'stored cover exists in LMS prefs storage');
+	is(Plugins::CoverArtFixer::CoverSaver::count_stored_covers(), 1, 'stored_covers_count is 1');
+
+	# Scanner should now report album 10 as ok with source=lms_storage
+	my $rec = Plugins::CoverArtFixer::Scanner::inspect_album_by_id(10);
+	is($rec->{status}, 'ok',          'Scanner sees stored cover as ok');
+	is($rec->{source}, 'lms_storage', 'Scanner reports source=lms_storage');
+
+	# Simulate a full Clear & Rescan: album gets a brand-new ID (99) and artwork resets
+	%Slim::Schema::ALBUMS = (
+		99 => { id => 99, title => 'Doe De Dub', artist => 'Doe Maar', year => 1982, artwork => 'bad99', musicbrainz_id => '' },
+	);
+	%Slim::Schema::TRACKS = (
+		501 => { id => 501, album => 99, audio => 1, url => "file://$ro_track", cover => '999', coverid => 'bad99' },
+	);
+
+	Plugins::CoverArtFixer::Plugin::onRescanDone();
+	Slim::Utils::Timers::flush_all();
+
+	is($Slim::Schema::TRACKS{501}{cover}, $auto_res->{primary_path}, 'rescan hook re-attached stored cover to new album ID 99');
+	isnt($Slim::Schema::ALBUMS{99}{artwork}, 'bad99', 'rescan hook updated albums.artwork');
+	is($Slim::Schema::ALBUMS{99}{artwork}, $Slim::Schema::TRACKS{501}{coverid}, 'albums.artwork matches re-applied coverid');
+
+	# Restore permissions so tempdir cleanup can remove $ro_dir
+	chmod 0755, $ro_dir;
+};
+
+# ---------------------------------------------------------------------------
+# 6. Album context menu (Slim::Menu::AlbumInfo) tests
+# ---------------------------------------------------------------------------
+subtest 'AlbumInfo context menu exposes search, Web UI link, and in-menu apply' => sub {
+	ok(exists $Slim::Menu::AlbumInfo::PROVIDERS{coverartfixer}, 'registered coverartfixer AlbumInfo provider');
+
+	my $prefs_root = tempdir(CLEANUP => 1);
+	local $Slim::Utils::OSDetect::PREFS_DIR = $prefs_root;
+
+	my $lib = tempdir(CLEANUP => 1);
+	my $dir = File::Spec->catdir($lib, 'Miles Davis', 'Kind of Blue');
+	make_path($dir);
+	my $track = File::Spec->catfile($dir, '01.flac');
+	write_bin($track, 'audio');
+
+	%Slim::Schema::ALBUMS = (
+		42 => { id => 42, title => 'Kind of Blue', artist => 'Miles Davis', year => 1959, artwork => '', musicbrainz_id => '' },
+	);
+	%Slim::Schema::TRACKS = (
+		301 => { id => 301, album => 42, audio => 1, url => "file://$track", cover => '0', coverid => '' },
+	);
+
+	my $mock_contrib = bless { name => 'Miles Davis' }, 'MockContrib';
+	my $mock_album   = bless { id => 42, title => 'Kind of Blue', contributor => $mock_contrib }, 'MockAlbum';
+	my $remote_album = bless { id => 999, title => 'Remote Only', contributor => $mock_contrib }, 'MockAlbum';
+
+	{
+		package MockContrib;
+		sub name { $_[0]->{name} }
+		package MockAlbum;
+		sub id             { $_[0]->{id} }
+		sub title          { $_[0]->{title} }
+		sub contributor    { $_[0]->{contributor} }
+		sub musicbrainz_id { '' }
+	}
+
+	is(Plugins::CoverArtFixer::Plugin::albumInfoHandler(undef, undef, $remote_album), undef, 'omits menu on non-local album');
+
+	my $menu_item = Plugins::CoverArtFixer::Plugin::albumInfoHandler(undef, undef, $mock_album);
+	ok($menu_item && $menu_item->{type} eq 'link', 'returns link item for local album');
+	is($menu_item->{passthrough}[0]{album_id}, 42, 'passes album_id=42 in passthrough');
+
+	my $mbid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+	my $valid_jpg = make_jpeg(1000, 1000);
+	local $Slim::Networking::SimpleAsyncHTTP::HANDLER = sub {
+		my ($url) = @_;
+		if ($url =~ m{musicbrainz\.org/ws/2/release/\?}) {
+			return {
+				ok      => 1,
+				content => encode_json({
+					releases => [ {
+						id                  => $mbid,
+						title               => 'Kind of Blue',
+						status              => 'Official',
+						date                => '1959',
+						country             => 'US',
+						score               => 100,
+						'artist-credit'     => [ { name => 'Miles Davis' } ],
+						media               => [ { format => 'CD' } ],
+						'cover-art-archive' => { front => JSON::PP::true, artwork => JSON::PP::true },
+					} ],
+				}),
+			};
+		}
+		if ($url =~ m{coverartarchive\.org/release/\Q$mbid\E$}) {
+			return {
+				ok      => 1,
+				content => encode_json({
+					images => [ {
+						id         => '777',
+						front      => JSON::PP::true,
+						approved   => JSON::PP::true,
+						types      => ['Front'],
+						image      => "https://coverartarchive.org/release/$mbid/777.jpg",
+						thumbnails => { '500' => "https://coverartarchive.org/release/$mbid/777-500.jpg" },
+					} ],
+				}),
+			};
+		}
+		if ($url =~ m{777\.jpg$}) {
+			return { ok => 1, content => $valid_jpg };
+		}
+		return { ok => 0, code => 404, error => 'Not found' };
+	};
+
+	# Invoke submenu callback
+	Plugins::CoverArtFixer::MusicBrainz::reset_rate_limit();
+	my $submenu_res;
+	$menu_item->{url}->(undef, sub { $submenu_res = shift }, {}, @{ $menu_item->{passthrough} });
+	Slim::Utils::Timers::flush_all();
+
+	ok($submenu_res && ref($submenu_res->{items}) eq 'ARRAY', 'context submenu returned items');
+	like($submenu_res->{items}[0]{weblink}, qr{/plugins/CoverArtFixer/index\.html\?album_id=42$}, 'first item links directly to Web UI for album 42');
+	like($submenu_res->{items}[1]{name}, qr/Current cover: Missing/i, 'second item shows current cover status');
+
+	my $cand_item = $submenu_res->{items}[2];
+	ok($cand_item && $cand_item->{image} =~ /777-500\.jpg/, 'third item shows MusicBrainz cover candidate thumbnail');
+
+	# Click the candidate directly in the context menu to apply cover
+	my $prefs = Slim::Utils::Prefs::preferences('plugin.coverartfixer');
+	$prefs->set('storage_mode',   'auto');
+	$prefs->set('cover_filename', 'cover');
+	my $apply_res;
+	$cand_item->{url}->(undef, sub { $apply_res = shift }, {}, @{ $cand_item->{passthrough} });
+
+	like($apply_res->{items}[0]{name}, qr/Saved 1000x1000 JPEG/i, 'in-menu selection downloaded and saved cover');
+	ok(-f File::Spec->catfile($dir, 'cover.jpg'), 'in-menu apply saved cover.jpg to album folder');
 };
 
 done_testing();

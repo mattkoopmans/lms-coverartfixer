@@ -14,6 +14,19 @@
 		[% END %]
 	[% END %]
 
+	[% WRAPPER setting title="PLUGIN_COVER_ART_FIXER_STORAGE_MODE" desc="PLUGIN_COVER_ART_FIXER_STORAGE_MODE_DESC" %]
+		<select class="stdedit" name="pref_storage_mode">
+			<option value="auto" [% IF prefs.storage_mode == 'auto' || !prefs.storage_mode %]selected[% END %]>[% "PLUGIN_COVER_ART_FIXER_STORAGE_AUTO" | string %]</option>
+			<option value="album_folder" [% IF prefs.storage_mode == 'album_folder' %]selected[% END %]>[% "PLUGIN_COVER_ART_FIXER_STORAGE_ALBUM" | string %]</option>
+			<option value="plugin_storage" [% IF prefs.storage_mode == 'plugin_storage' %]selected[% END %]>[% "PLUGIN_COVER_ART_FIXER_STORAGE_PLUGIN" | string %]</option>
+		</select>
+		[% IF stored_covers_count %]
+			<div style="margin-top:6px;font-size:90%;opacity:0.85;">
+				Currently storing [% stored_covers_count %] cover(s) in LMS plugin storage (<code>[% plugin_storage_dir | html %]</code>).
+			</div>
+		[% END %]
+	[% END %]
+
 	[% WRAPPER setting title="PLUGIN_COVER_ART_FIXER_MIN_SIZE" desc="PLUGIN_COVER_ART_FIXER_MIN_SIZE_DESC" %]
 		<input type="text" class="stdedit" name="pref_min_size" value="[% prefs.min_size %]" size="6" /> px
 	[% END %]

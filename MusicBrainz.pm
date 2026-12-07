@@ -22,7 +22,7 @@ use Slim::Utils::Timers;
 
 use Plugins::CoverArtFixer::ImageInspector;
 
-use constant USER_AGENT          => 'LMS-CoverArtFixer/0.1 ( https://github.com/mattkoopmans/lms-coverartfixer )';
+use constant USER_AGENT          => 'LMS-CoverArtFixer/0.2 ( https://github.com/mattkoopmans/lms-coverartfixer )';
 use constant MB_API_BASE         => 'https://musicbrainz.org/ws/2';
 use constant CAA_BASE            => 'https://coverartarchive.org';
 use constant MB_MIN_INTERVAL     => 1.1;  # MusicBrainz rate limit: max 1 req/sec
@@ -111,12 +111,18 @@ sub _mb_get {
 	_drain_mb_queue();
 }
 
+sub reset_rate_limit {
+	$mb_last_req_at = 0;
+	$mb_timer_set   = 0;
+	@mb_queue       = ();
+}
+
 sub _drain_mb_queue {
 	return if $mb_timer_set || !@mb_queue;
 
 	my $now     = time();
 	my $elapsed = $now - $mb_last_req_at;
-	if ($elapsed < MB_MIN_INTERVAL) {
+	if ($elapsed < MB_MIN_INTERVAL - 0.05) {
 		my $wait = MB_MIN_INTERVAL - $elapsed;
 		$mb_timer_set = 1;
 		Slim::Utils::Timers::setTimer(undef, $now + $wait, sub {

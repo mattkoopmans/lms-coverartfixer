@@ -3,7 +3,7 @@
   <name>PLUGIN_COVER_ART_FIXER</name>
   <module>Plugins::CoverArtFixer::Plugin</module>
   <category>tools</category>
-  <version>0.1</version>
+  <version>0.2</version>
   <description>PLUGIN_COVER_ART_FIXER_DESC</description>
   <creator>Matt Koopmans</creator>
   <homepageURL>https://github.com/mattkoopmans/lms-coverartfixer#readme</homepageURL>
