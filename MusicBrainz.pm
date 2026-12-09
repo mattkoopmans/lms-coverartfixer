@@ -1,7 +1,13 @@
 package Plugins::CoverArtFixer::MusicBrainz;
 
 # Asynchronous MusicBrainz WS/2 and Cover Art Archive client for Lyrion Music Server.
-# Obeys MusicBrainz's 1 req/sec rate limit and User-Agent requirement.
+# Features:
+#   - Queries Cover Art Archive directly first when an album already has an MBID
+#     (avoiding MusicBrainz's 1 req/sec API limit entirely whenever possible).
+#   - Strictly serializes MusicBrainz WS/2 requests (1 in-flight at a time, spaced
+#     after completion) and caches responses in memory + via SimpleAsyncHTTP.
+#   - Automatically retries HTTP 503/429/502/504 responses with exponential backoff
+#     (honoring Retry-After headers when present).
 
 use strict;
 use warnings;
@@ -22,22 +28,36 @@ use Slim::Utils::Timers;
 
 use Plugins::CoverArtFixer::ImageInspector;
 
-use constant USER_AGENT          => 'LMS-CoverArtFixer/0.2 ( https://github.com/mattkoopmans/lms-coverartfixer )';
+use constant USER_AGENT          => 'LMS-CoverArtFixer/0.3 ( https://github.com/mattkoopmans/lms-coverartfixer )';
 use constant MB_API_BASE         => 'https://musicbrainz.org/ws/2';
 use constant CAA_BASE            => 'https://coverartarchive.org';
-use constant MB_MIN_INTERVAL     => 1.1;  # MusicBrainz rate limit: max 1 req/sec
 use constant MB_HTTP_TIMEOUT     => 20;
 use constant CAA_HTTP_TIMEOUT    => 20;
 use constant DOWNLOAD_TIMEOUT    => 35;
 use constant MAX_RELEASES_FETCH  => 8;
-use constant CAA_CONCURRENCY     => 3;
+use constant CAA_CONCURRENCY     => 2;
+use constant MB_MAX_RETRIES      => 3;
+use constant CAA_MAX_RETRIES     => 2;
+use constant MAX_RETRY_WAIT_SECS => 15;
+use constant CACHE_TTL_SECS      => 3600;
+use constant CACHE_MAX_ENTRIES   => 200;
+
+# Tunables (exposed as package vars so unit tests can run without real sleeps)
+our $MB_MIN_INTERVAL   = 1.35; # seconds after completion before next MB request
+our $MB_RETRY_BASE     = 2.0;  # exponential backoff base for MB 503/429/5xx
+our $CAA_RETRY_BASE    = 1.5;  # exponential backoff base for CAA transient 5xx
+our $RETRY_JITTER_MAX  = 0.5;
 
 my $log = logger('plugin.coverartfixer');
 
-# Serialized queue for MusicBrainz API requests to stay within 1 req/sec
+# Strictly serialized queue for MusicBrainz WS/2 requests (max 1 in-flight)
 my @mb_queue;
-my $mb_last_req_at = 0;
-my $mb_timer_set   = 0;
+my $mb_in_flight      = 0;
+my $mb_next_allowed   = 0;
+my $mb_timer_set      = 0;
+
+# Bounded in-memory TTL cache for successful MusicBrainz & CAA JSON responses
+my %json_cache;
 
 my $UUID_RE = qr/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -50,7 +70,7 @@ sub escape_lucene {
 	return $str;
 }
 
-# Clean common edition / remaster / disc suffixes for a fallback search.
+# Clean common edition / remaster / disc suffixes so searches match on the first request.
 sub clean_album_title {
 	my ($title) = @_;
 	return '' if !defined $title;
@@ -100,30 +120,111 @@ sub build_release_query {
 	return join(' AND ', @parts);
 }
 
-# Queue a MusicBrainz WS/2 GET request honoring the 1 req/sec rate limit.
+# Reset rate-limit state and in-memory cache (used by tests or shutdown).
+sub reset_rate_limit {
+	$mb_in_flight    = 0;
+	$mb_next_allowed = 0;
+	$mb_timer_set    = 0;
+	@mb_queue        = ();
+	%json_cache      = ();
+}
+
+sub _cache_get {
+	my ($key) = @_;
+	my $entry = $json_cache{$key} || return undef;
+	if (time() - $entry->{ts} > CACHE_TTL_SECS) {
+		delete $json_cache{$key};
+		return undef;
+	}
+	return $entry->{data};
+}
+
+sub _cache_put {
+	my ($key, $data) = @_;
+	if (scalar(keys %json_cache) >= CACHE_MAX_ENTRIES) {
+		my $now = time();
+		for my $k (keys %json_cache) {
+			delete $json_cache{$k} if $now - $json_cache{$k}{ts} > CACHE_TTL_SECS;
+		}
+		if (scalar(keys %json_cache) >= CACHE_MAX_ENTRIES) {
+			my @oldest = sort { $json_cache{$a}{ts} <=> $json_cache{$b}{ts} } keys %json_cache;
+			delete $json_cache{ $oldest[0] } if @oldest;
+		}
+	}
+	$json_cache{$key} = { ts => time(), data => $data };
+}
+
+# Extract HTTP status code and Retry-After seconds from SimpleAsyncHTTP error callback args.
+sub _extract_http_error_info {
+	my ($resp, $err, $raw_resp) = @_;
+	my $code = '';
+	my $retry_after;
+
+	if ($raw_resp && ref($raw_resp) && $raw_resp->can('code')) {
+		$code = $raw_resp->code // '';
+	}
+	if (!$code && $resp && ref($resp) && $resp->can('code')) {
+		$code = $resp->code // '';
+	}
+	if (!$code && defined $err && $err =~ /\b([45]\d\d)\b/) {
+		$code = $1;
+	}
+
+	if ($raw_resp && ref($raw_resp) && $raw_resp->can('header')) {
+		my $ra = $raw_resp->header('Retry-After');
+		if (defined $ra && $ra =~ /^\s*(\d+(?:\.\d+)?)\s*$/) {
+			$retry_after = $1 + 0;
+		}
+	}
+
+	return ($code, $retry_after);
+}
+
+sub _is_retryable_error {
+	my ($code, $err) = @_;
+	return 1 if defined $code && ($code eq '503' || $code eq '429' || $code eq '502' || $code eq '504');
+	return 1 if defined $err  && $err =~ /\b(?:503|429|502|504)\b|temporarily\s+unavailable|rate\s+limit|timed?\s*out/i;
+	return 0;
+}
+
+sub _compute_backoff {
+	my ($base, $attempt, $retry_after) = @_;
+	my $wait = $base * (2 ** ($attempt - 1));
+	if (defined $retry_after && $retry_after > $wait) {
+		$wait = $retry_after;
+	}
+	$wait += rand($RETRY_JITTER_MAX) if $RETRY_JITTER_MAX > 0;
+	$wait = MAX_RETRY_WAIT_SECS if $wait > MAX_RETRY_WAIT_SECS;
+	return $wait;
+}
+
+# Queue a MusicBrainz WS/2 GET request honoring strict 1-in-flight serialization,
+# response caching, and automatic exponential backoff retry on 503/429/5xx.
 sub _mb_get {
 	my ($url, $on_ok, $on_err) = @_;
+
+	my $cached = _cache_get($url);
+	if (defined $cached) {
+		$log->is_debug && $log->debug("MusicBrainz cache hit: $url");
+		$on_ok->($cached);
+		return;
+	}
+
 	push @mb_queue, {
-		url    => $url,
-		on_ok  => $on_ok,
-		on_err => $on_err,
+		url     => $url,
+		on_ok   => $on_ok,
+		on_err  => $on_err,
+		attempt => 0,
 	};
 	_drain_mb_queue();
 }
 
-sub reset_rate_limit {
-	$mb_last_req_at = 0;
-	$mb_timer_set   = 0;
-	@mb_queue       = ();
-}
-
 sub _drain_mb_queue {
-	return if $mb_timer_set || !@mb_queue;
+	return if $mb_in_flight || $mb_timer_set || !@mb_queue;
 
-	my $now     = time();
-	my $elapsed = $now - $mb_last_req_at;
-	if ($elapsed < MB_MIN_INTERVAL - 0.05) {
-		my $wait = MB_MIN_INTERVAL - $elapsed;
+	my $now = time();
+	if ($now < $mb_next_allowed - 0.05) {
+		my $wait = $mb_next_allowed - $now;
 		$mb_timer_set = 1;
 		Slim::Utils::Timers::setTimer(undef, $now + $wait, sub {
 			$mb_timer_set = 0;
@@ -133,31 +234,70 @@ sub _drain_mb_queue {
 	}
 
 	my $job = shift @mb_queue;
-	$mb_last_req_at = time();
 
-	$log->is_debug && $log->debug("MusicBrainz GET: $job->{url}");
+	# Check cache again in case an identical queued request just populated it
+	my $cached = _cache_get($job->{url});
+	if (defined $cached) {
+		$job->{on_ok}->($cached);
+		_drain_mb_queue() if @mb_queue;
+		return;
+	}
+
+	$mb_in_flight = 1;
+	$log->is_debug && $log->debug("MusicBrainz GET (attempt $job->{attempt}): $job->{url}");
 
 	my $http = Slim::Networking::SimpleAsyncHTTP->new(
 		sub {
 			my $resp = shift;
+			$mb_in_flight = 0;
+			my $next_at = time() + $MB_MIN_INTERVAL;
+			$mb_next_allowed = $next_at if $next_at > $mb_next_allowed;
+
 			my $data = eval { _decode_json($resp->content) };
 			if ($@ || ref($data) ne 'HASH') {
 				$job->{on_err}->('Invalid JSON response from MusicBrainz');
 			} else {
+				_cache_put($job->{url}, $data);
 				$job->{on_ok}->($data);
 			}
 			_drain_mb_queue() if @mb_queue;
 		},
 		sub {
-			my ($resp, $err) = @_;
-			my $code = $resp ? ($resp->code || '') : '';
+			my ($resp, $err, $raw_resp) = @_;
+			$mb_in_flight = 0;
+
+			my ($code, $retry_after) = _extract_http_error_info($resp, $err, $raw_resp);
 			$err ||= $code ? "HTTP $code" : 'Network error';
+
+			if (_is_retryable_error($code, $err) && $job->{attempt} < MB_MAX_RETRIES) {
+				$job->{attempt}++;
+				my $wait = _compute_backoff($MB_RETRY_BASE, $job->{attempt}, $retry_after);
+				my $next_at = time() + $wait;
+				$mb_next_allowed = $next_at if $next_at > $mb_next_allowed;
+
+				$log->info(sprintf(
+					'MusicBrainz returned %s; retrying in %.1fs (attempt %d/%d)',
+					$err, $wait, $job->{attempt}, MB_MAX_RETRIES,
+				));
+				unshift @mb_queue, $job;
+				_drain_mb_queue();
+				return;
+			}
+
+			my $next_at = time() + $MB_MIN_INTERVAL;
+			$mb_next_allowed = $next_at if $next_at > $mb_next_allowed;
+
 			$log->warn("MusicBrainz request failed ($job->{url}): $err");
-			$job->{on_err}->("MusicBrainz error: $err");
+			my $user_msg = ($code eq '503' || $code eq '429')
+				? "MusicBrainz is busy (HTTP $code) even after retries. Please wait a few seconds and try again."
+				: "MusicBrainz error: $err";
+			$job->{on_err}->($user_msg);
 			_drain_mb_queue() if @mb_queue;
 		},
 		{
 			timeout => MB_HTTP_TIMEOUT,
+			cache   => 1,
+			expires => CACHE_TTL_SECS,
 		},
 	);
 
@@ -166,17 +306,23 @@ sub _drain_mb_queue {
 		'User-Agent' => USER_AGENT,
 		'Accept'     => 'application/json',
 	);
-
-	# Schedule next queued request if any
-	_drain_mb_queue() if @mb_queue;
 }
 
-# Fetch Cover Art Archive JSON index for a release or release-group.
+# Fetch Cover Art Archive JSON index for a release or release-group, with caching
+# and automatic retry on transient 5xx/429 errors (never retrying 404).
 sub _caa_get {
-	my ($path, $on_ok, $on_err) = @_;
+	my ($path, $on_ok, $on_err, $attempt) = @_;
+	$attempt ||= 0;
 	my $url = CAA_BASE . $path;
 
-	$log->is_debug && $log->debug("CAA GET: $url");
+	my $cached = _cache_get($url);
+	if (defined $cached) {
+		$log->is_debug && $log->debug("CAA cache hit: $url");
+		$on_ok->($cached);
+		return;
+	}
+
+	$log->is_debug && $log->debug("CAA GET (attempt $attempt): $url");
 
 	my $http = Slim::Networking::SimpleAsyncHTTP->new(
 		sub {
@@ -185,16 +331,30 @@ sub _caa_get {
 			if ($@ || ref($data) ne 'HASH') {
 				$on_err->('Invalid JSON from Cover Art Archive');
 			} else {
+				_cache_put($url, $data);
 				$on_ok->($data);
 			}
 		},
 		sub {
-			my ($resp, $err) = @_;
-			my $code = $resp ? ($resp->code || '') : '';
+			my ($resp, $err, $raw_resp) = @_;
+			my ($code, $retry_after) = _extract_http_error_info($resp, $err, $raw_resp);
+
+			if ($code ne '404' && _is_retryable_error($code, $err) && $attempt < CAA_MAX_RETRIES) {
+				my $next_attempt = $attempt + 1;
+				my $wait = _compute_backoff($CAA_RETRY_BASE, $next_attempt, $retry_after);
+				$log->info(sprintf('Cover Art Archive returned %s; retrying in %.1fs', $err || "HTTP $code", $wait));
+				Slim::Utils::Timers::setTimer(undef, time() + $wait, sub {
+					_caa_get($path, $on_ok, $on_err, $next_attempt);
+				});
+				return;
+			}
+
 			$on_err->($code eq '404' ? '404' : ($err || "HTTP $code"));
 		},
 		{
 			timeout => CAA_HTTP_TIMEOUT,
+			cache   => 1,
+			expires => CACHE_TTL_SECS,
 		},
 	);
 
@@ -222,13 +382,16 @@ sub search_covers {
 
 	$mbid =~ s/^\s+|\s+$//g;
 
-	# If caller supplied an explicit MBID, query it directly first
+	# If caller supplied an explicit MBID, query Cover Art Archive directly first
+	# so we avoid hitting MusicBrainz's 1 req/sec API whenever CAA already has the cover.
 	if ($mbid ne '' && $mbid =~ $UUID_RE) {
 		_search_by_mbid($mbid, $artist, $album, $prefer_size, $cb);
 		return;
 	}
 
-	my $query = build_release_query($artist, $album, 0);
+	my $cleaned = clean_album_title($album);
+	my $search_album = ($cleaned ne '') ? $cleaned : $album;
+	my $query = build_release_query($artist, $search_album, 0);
 	if ($query eq '') {
 		$cb->({
 			candidates       => [],
@@ -239,10 +402,68 @@ sub search_covers {
 		return;
 	}
 
-	_search_releases_query($query, $artist, $album, $prefer_size, 0, $cb);
+	_search_releases_query($query, $artist, $search_album, $prefer_size, 0, $cb);
 }
 
+# CAA-first MBID lookup: tries coverartarchive.org/release/<mbid> and
+# coverartarchive.org/release-group/<mbid> BEFORE touching musicbrainz.org.
 sub _search_by_mbid {
+	my ($mbid, $artist, $album, $prefer_size, $cb) = @_;
+
+	my $stub_rel = {
+		id              => $mbid,
+		title           => $album  || 'Release',
+		'artist-credit' => [ { name => $artist || '' } ],
+	};
+
+	# Step 1: Direct CAA release lookup (0 MusicBrainz API calls)
+	_caa_get(
+		"/release/$mbid",
+		sub {
+			my ($caa) = @_;
+			my $cands = _extract_candidates($caa, $stub_rel, $prefer_size, 1);
+			if (@$cands) {
+				$cb->({
+					candidates       => $cands,
+					releases_checked => 1,
+					query            => "mbid:$mbid",
+				});
+				return;
+			}
+			_search_by_mbid_fallback($mbid, $artist, $album, $prefer_size, $cb);
+		},
+		sub {
+			# Step 2: Maybe the UUID is a release-group MBID — try CAA release-group directly
+			_caa_get(
+				"/release-group/$mbid",
+				sub {
+					my ($caa) = @_;
+					my $rg_stub = {
+						%$stub_rel,
+						'release-group' => { id => $mbid },
+					};
+					my $cands = _extract_candidates($caa, $rg_stub, $prefer_size, 1);
+					if (@$cands) {
+						$cb->({
+							candidates       => $cands,
+							releases_checked => 1,
+							query            => "release-group:$mbid",
+						});
+						return;
+					}
+					_search_by_mbid_fallback($mbid, $artist, $album, $prefer_size, $cb);
+				},
+				sub {
+					_search_by_mbid_fallback($mbid, $artist, $album, $prefer_size, $cb);
+				},
+			);
+		},
+	);
+}
+
+# Fallback when direct CAA lookup for $mbid returned nothing: ask MusicBrainz for the
+# release's release-group (to check its shared cover) or fall back to artist/album search.
+sub _search_by_mbid_fallback {
 	my ($mbid, $artist, $album, $prefer_size, $cb) = @_;
 
 	my $rel_url = MB_API_BASE . '/release/' . uri_escape_utf8($mbid) . '?inc=artists+release-groups+media&fmt=json';
@@ -250,89 +471,55 @@ sub _search_by_mbid {
 		$rel_url,
 		sub {
 			my ($rel) = @_;
-			my @releases = ($rel);
 			my $rg_id = ($rel->{'release-group'} && $rel->{'release-group'}->{id}) || '';
-
-			# Also check CAA for this exact release (and release-group fallback)
-			_fetch_caa_for_releases(\@releases, $prefer_size, $mbid, sub {
-				my ($candidates) = @_;
-				if (@$candidates) {
-					$cb->({
-						candidates       => $candidates,
-						releases_checked => scalar(@releases),
-						query            => "mbid:$mbid",
-					});
-					return;
-				}
-				# If exact release had no CAA images, try its release-group cover
-				if ($rg_id) {
-					_fetch_caa_release_group($rg_id, $rel, $prefer_size, sub {
-						my ($rg_cands) = @_;
-						if (@$rg_cands) {
-							$cb->({
-								candidates       => $rg_cands,
-								releases_checked => 1,
-								query            => "mbid:$mbid",
-							});
-						} else {
-							# Fall back to searching by artist/album if provided
-							my $q = build_release_query($artist, $album, 0);
-							if ($q ne '') {
-								_search_releases_query($q, $artist, $album, $prefer_size, 0, $cb);
-							} else {
-								$cb->({
-									candidates       => [],
-									releases_checked => 1,
-									query            => "mbid:$mbid",
-								});
-							}
-						}
-					});
-				} else {
-					$cb->({
-						candidates       => [],
-						releases_checked => 1,
-						query            => "mbid:$mbid",
-					});
-				}
-			});
+			if ($rg_id) {
+				_fetch_caa_release_group($rg_id, $rel, $prefer_size, sub {
+					my ($rg_cands) = @_;
+					if (@$rg_cands) {
+						$cb->({
+							candidates       => $rg_cands,
+							releases_checked => 1,
+							query            => "mbid:$mbid",
+						});
+					} else {
+						_fallback_to_text_search($mbid, $artist, $album, $prefer_size, $cb);
+					}
+				});
+			} else {
+				_fallback_to_text_search($mbid, $artist, $album, $prefer_size, $cb);
+			}
 		},
 		sub {
-			# Maybe the supplied UUID was a release-group MBID instead of a release MBID
-			_caa_get(
-				"/release-group/$mbid",
-				sub {
-					my ($caa) = @_;
-					my $fake_rel = {
-						id              => $mbid,
-						title           => $album || 'Release Group',
-						'artist-credit' => [ { name => $artist || '' } ],
-						'release-group' => { id => $mbid },
-					};
-					my $cands = _extract_candidates($caa, $fake_rel, $prefer_size, 1);
-					$cb->({
-						candidates       => $cands,
-						releases_checked => 1,
-						query            => "release-group:$mbid",
-					});
-				},
-				sub {
-					my ($err) = @_;
-					my $q = build_release_query($artist, $album, 0);
-					if ($q ne '') {
-						_search_releases_query($q, $artist, $album, $prefer_size, 0, $cb);
-					} else {
-						$cb->({
-							candidates       => [],
-							releases_checked => 0,
-							query            => "mbid:$mbid",
-							error            => "No MusicBrainz release or cover art found for ID $mbid ($err)",
-						});
-					}
-				},
-			);
+			my ($err) = @_;
+			my $cleaned = clean_album_title($album);
+			my $q = build_release_query($artist, $cleaned || $album, 0);
+			if ($q ne '' && $err !~ /busy \(HTTP (?:503|429)\)/i) {
+				_search_releases_query($q, $artist, $cleaned || $album, $prefer_size, 0, $cb);
+			} else {
+				$cb->({
+					candidates       => [],
+					releases_checked => 0,
+					query            => "mbid:$mbid",
+					error            => $err,
+				});
+			}
 		},
 	);
+}
+
+sub _fallback_to_text_search {
+	my ($mbid, $artist, $album, $prefer_size, $cb) = @_;
+	my $cleaned = clean_album_title($album);
+	my $q = build_release_query($artist, $cleaned || $album, 0);
+	if ($q ne '') {
+		_search_releases_query($q, $artist, $cleaned || $album, $prefer_size, 0, $cb);
+	} else {
+		$cb->({
+			candidates       => [],
+			releases_checked => 1,
+			query            => "mbid:$mbid",
+		});
+	}
 }
 
 sub _search_releases_query {
@@ -346,17 +533,15 @@ sub _search_releases_query {
 			my ($data) = @_;
 			my $releases = (ref($data->{releases}) eq 'ARRAY') ? $data->{releases} : [];
 
-			# Prioritize releases that MusicBrainz knows have cover art
 			my @ranked = rank_releases($releases);
 
-			# If strict search returned nothing with cover art, try a cleaned/relaxed fallback once
 			my @with_art = grep {
 				$_->{'cover-art-archive'} && ($_->{'cover-art-archive'}->{front} || $_->{'cover-art-archive'}->{artwork})
 			} @ranked;
 
+			# If strict search returned nothing with cover art, try a relaxed query once
 			if (!@with_art && !$is_fallback) {
-				my $cleaned = clean_album_title($album);
-				my $fb_query = build_release_query($artist, $cleaned || $album, 1);
+				my $fb_query = build_release_query($artist, $album, 1);
 				if ($fb_query ne '' && $fb_query ne $query) {
 					_search_releases_query($fb_query, $artist, $album, $prefer_size, 1, $cb);
 					return;
@@ -633,9 +818,10 @@ sub _extract_candidates {
 	return @front ? \@front : \@other;
 }
 
-# Download a selected cover image asynchronously and verify its integrity.
+# Download a selected cover image asynchronously with transient retry and integrity check.
 sub download_cover {
-	my ($url, $on_ok, $on_err) = @_;
+	my ($url, $on_ok, $on_err, $attempt) = @_;
+	$attempt ||= 0;
 	$url = normalize_caa_url($url);
 
 	if (!is_allowed_cover_url($url)) {
@@ -656,7 +842,7 @@ sub download_cover {
 
 			my $info = Plugins::CoverArtFixer::ImageInspector::inspect_bytes(
 				\$bytes,
-				min_size   => 1, # validate integrity regardless of threshold
+				min_size   => 1,
 				deep_check => 1,
 			);
 
@@ -668,8 +854,19 @@ sub download_cover {
 			$on_ok->(\$bytes, $info);
 		},
 		sub {
-			my ($resp, $err) = @_;
-			my $code = $resp ? ($resp->code || '') : '';
+			my ($resp, $err, $raw_resp) = @_;
+			my ($code, $retry_after) = _extract_http_error_info($resp, $err, $raw_resp);
+
+			if (_is_retryable_error($code, $err) && $attempt < CAA_MAX_RETRIES) {
+				my $next_attempt = $attempt + 1;
+				my $wait = _compute_backoff($CAA_RETRY_BASE, $next_attempt, $retry_after);
+				$log->info(sprintf('Cover download got %s; retrying in %.1fs', $err || "HTTP $code", $wait));
+				Slim::Utils::Timers::setTimer(undef, time() + $wait, sub {
+					download_cover($url, $on_ok, $on_err, $next_attempt);
+				});
+				return;
+			}
+
 			$err ||= $code ? "HTTP $code" : 'Download failed';
 			$log->warn("Failed to download cover art ($url): $err");
 			$on_err->("Failed to download cover art: $err");

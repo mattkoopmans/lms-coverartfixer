@@ -10,10 +10,8 @@ A plugin for **Lyrion Music Server** (LMS 8.0+ / 9.x) that audits your local mus
   - **Small**: Albums whose cover width or height is below your configured minimum (default `500 px`, adjustable on the fly or in Settings).
   - **Corrupted**: Detects zero-byte files, HTML/text error files saved with `.jpg` extensions, truncated JPEG/PNG/GIF/WebP/BMP files, invalid headers, unreadable embedded artwork, and (via LMS's `Image::Scale`) broken compressed scanlines.
 - **MusicBrainz & Cover Art Archive Integration**:
-  - Uses existing `musicbrainz_id` metadata when available, or searches MusicBrainz by Artist + Album (with automatic relaxed fallback for remastered/deluxe titles).
-  - Lets you edit Artist, Album, or paste a MusicBrainz Release / Release-Group UUID or URL directly inside the picker modal.
-  - Previews candidate covers with release year, country, format (CD/Vinyl/Digital), cover type, and resolution choices (`Full`, `1200 px`, `500 px`).
-  - Obeys MusicBrainz's 1 request/second rate limit and User-Agent policy.
+  - Queries Cover Art Archive directly first when an album already has a MusicBrainz ID (avoiding MusicBrainz's 1 req/sec API rate limit whenever possible), and falls back to MusicBrainz release/release-group search when needed.
+  - Serializes MusicBrainz requests strictly (1 in-flight at a time), caches responses, and automatically retries transient HTTP 503/429 responses with exponential backoff.
 - **Album Context Menu Integration**: Adds **Find / Replace Cover Art** directly under every local album's context (`...` / More) menu in Material Skin, Default Skin, Classic Skin, and mobile/hardware controllers — letting you pick a MusicBrainz cover right in the menu or jump straight to that album in the Cover Art Fixer web UI.
 - **Read-Only Library Storage Mode**: Works even if your music folders are mounted read-only! In **Auto** mode (default), covers are saved into the album folder when writable and automatically stored in LMS's own writable plugin directory when read-only — and are automatically re-applied after any LMS library rescan (even a full Clear & Rescan).
 - **Safe Save & Instant LMS Refresh**:

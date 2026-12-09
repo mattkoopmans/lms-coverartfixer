@@ -24,7 +24,7 @@ use Plugins::CoverArtFixer::CoverSaver;
 use Plugins::CoverArtFixer::MusicBrainz;
 use Plugins::CoverArtFixer::Scanner;
 
-use constant PLUGIN_VERSION => '0.2';
+use constant PLUGIN_VERSION => '0.3';
 
 my $log = Slim::Utils::Log->addLogCategory({
 	'category'     => 'plugin.coverartfixer',

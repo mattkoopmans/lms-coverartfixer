@@ -611,6 +611,148 @@ subtest 'MusicBrainz query building, URL policy, search, and download' => sub {
 };
 
 # ---------------------------------------------------------------------------
+# 2b. MusicBrainz 503 retry, CAA-first MBID lookup, and response caching
+# ---------------------------------------------------------------------------
+subtest 'MusicBrainz avoids 503s via CAA-first MBID lookup, 503 backoff retry, and caching' => sub {
+	no warnings 'once';
+	local $Plugins::CoverArtFixer::MusicBrainz::MB_MIN_INTERVAL  = 0;
+	local $Plugins::CoverArtFixer::MusicBrainz::MB_RETRY_BASE    = 0;
+	local $Plugins::CoverArtFixer::MusicBrainz::CAA_RETRY_BASE   = 0;
+	local $Plugins::CoverArtFixer::MusicBrainz::RETRY_JITTER_MAX = 0;
+
+	Plugins::CoverArtFixer::MusicBrainz::reset_rate_limit();
+
+	# 1. CAA-first MBID lookup makes ZERO musicbrainz.org calls when CAA has artwork
+	my $mbid_caa = '22222222-3333-4444-5555-666666666666';
+	my $mb_hits  = 0;
+	my $caa_hits = 0;
+	local $Slim::Networking::SimpleAsyncHTTP::HANDLER = sub {
+		my ($url) = @_;
+		if ($url =~ m{musicbrainz\.org}) {
+			$mb_hits++;
+			return { ok => 0, code => 503, error => '503 Service Temporarily Unavailable' };
+		}
+		if ($url =~ m{coverartarchive\.org/release/\Q$mbid_caa\E$}) {
+			$caa_hits++;
+			return {
+				ok      => 1,
+				content => encode_json({
+					images => [ {
+						id         => '555001',
+						front      => JSON::PP::true,
+						approved   => JSON::PP::true,
+						types      => ['Front'],
+						image      => "https://coverartarchive.org/release/$mbid_caa/555001.jpg",
+						thumbnails => { '500' => "https://coverartarchive.org/release/$mbid_caa/555001-500.jpg" },
+					} ],
+				}),
+			};
+		}
+		return { ok => 0, code => 404, error => 'Not found' };
+	};
+
+	my $caa_first_res;
+	Plugins::CoverArtFixer::MusicBrainz::search_covers(
+		{ artist => 'Doe Maar', album => 'Doe De Dub', mbid => $mbid_caa, prefer_size => 'full' },
+		sub { $caa_first_res = shift },
+	);
+	Slim::Utils::Timers::flush_all();
+
+	is($mb_hits,  0, 'MBID search skipped musicbrainz.org completely when CAA had cover');
+	is($caa_hits, 1, 'MBID search queried Cover Art Archive directly');
+	is(scalar(@{ $caa_first_res->{candidates} || [] }), 1, 'returned candidate from CAA directly');
+	is($caa_first_res->{candidates}[0]{is_exact_mbid}, 1, 'marked candidate as exact MBID match');
+
+	# 2. Cached repeat query makes 0 additional HTTP requests
+	my $cached_res;
+	Plugins::CoverArtFixer::MusicBrainz::search_covers(
+		{ artist => 'Doe Maar', album => 'Doe De Dub', mbid => $mbid_caa, prefer_size => 'full' },
+		sub { $cached_res = shift },
+	);
+	is($caa_hits, 1, 'repeat search served from cache with 0 extra CAA hits');
+	is(scalar(@{ $cached_res->{candidates} || [] }), 1, 'cached search returned candidate');
+
+	# 3. MusicBrainz 503 retry succeeds after two transient 503s (and cleans edition suffix upfront)
+	Plugins::CoverArtFixer::MusicBrainz::reset_rate_limit();
+	my $mb_attempts = 0;
+	my $seen_query  = '';
+	my $rel_id      = '33333333-4444-5555-6666-777777777777';
+	local $Slim::Networking::SimpleAsyncHTTP::HANDLER = sub {
+		my ($url) = @_;
+		if ($url =~ m{musicbrainz\.org/ws/2/release/\?}) {
+			$mb_attempts++;
+			$seen_query = $url;
+			if ($mb_attempts <= 2) {
+				return { ok => 0, code => 503, error => '503 Service Temporarily Unavailable' };
+			}
+			return {
+				ok      => 1,
+				content => encode_json({
+					releases => [ {
+						id                  => $rel_id,
+						title               => 'Abbey Road',
+						status              => 'Official',
+						date                => '1969',
+						country             => 'GB',
+						score               => 100,
+						'artist-credit'     => [ { name => 'The Beatles' } ],
+						media               => [ { format => 'Vinyl' } ],
+						'cover-art-archive' => { front => JSON::PP::true, artwork => JSON::PP::true },
+					} ],
+				}),
+			};
+		}
+		if ($url =~ m{coverartarchive\.org/release/\Q$rel_id\E$}) {
+			return {
+				ok      => 1,
+				content => encode_json({
+					images => [ {
+						id         => '888001',
+						front      => JSON::PP::true,
+						approved   => JSON::PP::true,
+						types      => ['Front'],
+						image      => "https://coverartarchive.org/release/$rel_id/888001.jpg",
+						thumbnails => { '500' => "https://coverartarchive.org/release/$rel_id/888001-500.jpg" },
+					} ],
+				}),
+			};
+		}
+		return { ok => 0, code => 404, error => 'Not found' };
+	};
+
+	my $retry_res;
+	Plugins::CoverArtFixer::MusicBrainz::search_covers(
+		{ artist => 'The Beatles', album => 'Abbey Road (2019 Remaster)', prefer_size => 'full' },
+		sub { $retry_res = shift },
+	);
+	Slim::Utils::Timers::flush_all();
+
+	is($mb_attempts, 3, 'automatically retried MusicBrainz 503 twice and succeeded on 3rd attempt');
+	ok($retry_res && !$retry_res->{error}, 'search succeeded after transient 503s');
+	is(scalar(@{ $retry_res->{candidates} || [] }), 1, 'found cover after retry');
+	unlike($seen_query, qr/Remaster/i, 'cleaned edition suffix before first MusicBrainz query');
+
+	# 4. Persistent 503 exhausts retries and returns a clear user-friendly message
+	Plugins::CoverArtFixer::MusicBrainz::reset_rate_limit();
+	my $fail_attempts = 0;
+	local $Slim::Networking::SimpleAsyncHTTP::HANDLER = sub {
+		my ($url) = @_;
+		$fail_attempts++;
+		return { ok => 0, code => 503, error => '503 Service Temporarily Unavailable' };
+	};
+
+	my $fail_res;
+	Plugins::CoverArtFixer::MusicBrainz::search_covers(
+		{ artist => 'Busy Artist', album => 'Busy Album', prefer_size => 'full' },
+		sub { $fail_res = shift },
+	);
+	Slim::Utils::Timers::flush_all();
+
+	is($fail_attempts, 4, 'attempted initial request + 3 retries before failing');
+	like($fail_res->{error}, qr/busy \(HTTP 503\)/i, 'returns friendly busy message after exhausting retries');
+};
+
+# ---------------------------------------------------------------------------
 # 3. End-to-end Plugin, Scanner, CoverSaver, and CLI/JSON-RPC tests
 # ---------------------------------------------------------------------------
 subtest 'End-to-end scan, filter, search, apply cover, and DB/cache refresh' => sub {
